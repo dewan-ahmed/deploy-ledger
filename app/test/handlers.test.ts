@@ -1,3 +1,4 @@
+import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { APIGatewayProxyEvent, SQSEvent } from 'aws-lambda';
@@ -44,6 +45,25 @@ describe('createEvent', () => {
   it('rejects invalid JSON and invalid events without touching AWS', async () => {
     expect((await createEvent(apiEvent({ body: '{not json' }))).statusCode).toBe(400);
     expect((await createEvent(apiEvent({ body: JSON.stringify({ service: 'x' }) }))).statusCode).toBe(400);
+    expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
+    expect(sqs.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+
+  it('rejects a future deployedAt without touching DynamoDB or SQS', async () => {
+    const deployedAt = new Date(Date.now() + 60_000).toISOString();
+    const res = await createEvent(
+      apiEvent({
+        body: JSON.stringify({
+          service: 'checkout',
+          environment: 'production',
+          version: '1.0.0',
+          status: 'success',
+          deployedAt,
+        }),
+      }),
+    );
+
+    expect(res.statusCode).toBe(400);
     expect(ddb.commandCalls(PutCommand)).toHaveLength(0);
     expect(sqs.commandCalls(SendMessageCommand)).toHaveLength(0);
   });
@@ -103,6 +123,84 @@ describe('aggregateMetrics', () => {
     expect(ddb.commandCalls(QueryCommand)).toHaveLength(1);
     const put = ddb.commandCalls(PutCommand)[0].args[0].input;
     expect(put.Item).toMatchObject({ PK: 'SERVICE#checkout', SK: 'METRICS', totalDeployments: 1 });
+  });
+
+  it('excludes future events from the aggregation window', async () => {
+    const now = new Date('2026-10-28T12:00:00.000Z');
+    jest.useFakeTimers({ now });
+
+    try {
+      const items = [
+        {
+          PK: 'SERVICE#checkout',
+          SK: 'EVENT#2026-10-27T12:00:00.000Z#past',
+          eventId: 'past',
+          service: 'checkout',
+          status: 'success',
+          deployedAt: '2026-10-27T12:00:00.000Z',
+        },
+        {
+          PK: 'SERVICE#checkout',
+          SK: 'EVENT#2026-10-28T12:00:00.000Z#current',
+          eventId: 'current',
+          service: 'checkout',
+          status: 'success',
+          deployedAt: '2026-10-28T12:00:00.000Z',
+        },
+        {
+          PK: 'SERVICE#checkout',
+          SK: 'EVENT#2026-10-28T12:00:00.001Z#future',
+          eventId: 'future',
+          service: 'checkout',
+          status: 'success',
+          deployedAt: '2026-10-28T12:00:00.001Z',
+        },
+      ];
+      ddb.on(QueryCommand).callsFake((input) => {
+        const from = String(input.ExpressionAttributeValues?.[':from']);
+        const to = String(input.ExpressionAttributeValues?.[':to']);
+        return { Items: items.filter((item) => item.SK >= from && item.SK <= to) };
+      });
+      ddb.on(PutCommand).resolves({});
+
+      const res = await aggregateMetrics({ Records: [message('m1', '{"service":"checkout"}')] });
+
+      expect(res.batchItemFailures).toEqual([]);
+      const put = ddb.commandCalls(PutCommand)[0].args[0].input;
+      expect(put.Item).toMatchObject({ totalDeployments: 2 });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not overwrite newer metrics from an overlapping batch', async () => {
+    const older = '2026-10-28T11:59:59.000Z';
+    const newer = '2026-10-28T12:00:00.000Z';
+    jest.useFakeTimers({ now: new Date(older) });
+
+    try {
+      ddb.on(QueryCommand).resolves({ Items: [] });
+      let storedUpdatedAt = newer;
+      ddb.on(PutCommand).callsFake((input) => {
+        const incomingUpdatedAt = String(input.Item?.updatedAt);
+        const rejectsStaleWrite =
+          input.ConditionExpression === 'attribute_not_exists(updatedAt) OR updatedAt <= :updatedAt' &&
+          input.ExpressionAttributeValues?.[':updatedAt'] === incomingUpdatedAt &&
+          storedUpdatedAt > incomingUpdatedAt;
+        if (rejectsStaleWrite) {
+          throw new ConditionalCheckFailedException({ message: 'newer metrics exist', $metadata: {} });
+        }
+        storedUpdatedAt = incomingUpdatedAt;
+        return {};
+      });
+
+      const res = await aggregateMetrics({ Records: [message('m1', '{"service":"checkout"}')] });
+
+      expect(res.batchItemFailures).toEqual([]);
+      expect(storedUpdatedAt).toBe(newer);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('reports only the affected messages as failures', async () => {
