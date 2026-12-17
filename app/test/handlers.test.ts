@@ -125,6 +125,20 @@ describe('aggregateMetrics', () => {
     expect(put.Item).toMatchObject({ PK: 'SERVICE#checkout', SK: 'METRICS', totalDeployments: 1 });
   });
 
+  it('uses consistent reads for every aggregation query page', async () => {
+    ddb.on(QueryCommand)
+      .resolvesOnce({ Items: [], LastEvaluatedKey: { PK: 'SERVICE#checkout', SK: 'EVENT#next' } })
+      .resolvesOnce({ Items: [] });
+    ddb.on(PutCommand).resolves({});
+
+    const res = await aggregateMetrics({ Records: [message('m1', '{"service":"checkout"}')] });
+
+    expect(res.batchItemFailures).toEqual([]);
+    const queries = ddb.commandCalls(QueryCommand);
+    expect(queries).toHaveLength(2);
+    expect(queries.map((call) => call.args[0].input.ConsistentRead)).toEqual([true, true]);
+  });
+
   it('excludes future events from the aggregation window', async () => {
     const now = new Date('2026-10-28T12:00:00.000Z');
     jest.useFakeTimers({ now });
@@ -201,6 +215,25 @@ describe('aggregateMetrics', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it("returns only the failing service's messages when a metrics write fails", async () => {
+    ddb.on(QueryCommand).resolves({ Items: [] });
+    ddb.on(PutCommand).callsFake((input) => {
+      if (input.Item?.PK === 'SERVICE#checkout') throw new Error('write throttled');
+      return {};
+    });
+
+    const res = await aggregateMetrics({
+      Records: [
+        message('m1', '{"service":"checkout"}'),
+        message('m2', '{"service":"payments"}'),
+        message('m3', '{"service":"checkout"}'),
+      ],
+    });
+
+    expect(res.batchItemFailures.map((failure) => failure.itemIdentifier).sort()).toEqual(['m1', 'm3']);
+    expect(ddb.commandCalls(PutCommand)).toHaveLength(2);
   });
 
   it('reports only the affected messages as failures', async () => {

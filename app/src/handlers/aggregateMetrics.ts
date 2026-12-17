@@ -18,6 +18,7 @@ async function loadWindowEvents(service: string, now: Date): Promise<DeploymentE
     const page = await doc.send(
       new QueryCommand({
         TableName: tableName(),
+        ConsistentRead: true,
         KeyConditionExpression: 'PK = :pk AND SK BETWEEN :from AND :to',
         ExpressionAttributeValues: {
           ':pk': servicePk(service),
