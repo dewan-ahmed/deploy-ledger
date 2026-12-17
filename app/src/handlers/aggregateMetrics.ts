@@ -1,3 +1,4 @@
+import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { SQSBatchItemFailure, SQSBatchResponse, SQSEvent } from 'aws-lambda';
 import { doc, EVENT_SK_PREFIX, METRICS_SK, servicePk, tableName } from '../lib/db';
@@ -8,6 +9,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 async function loadWindowEvents(service: string, now: Date): Promise<DeploymentEvent[]> {
   const since = new Date(now.getTime() - METRICS_WINDOW_DAYS * DAY_MS).toISOString();
+  // The high suffix keeps events exactly at now inside the inclusive BETWEEN range.
+  const throughNow = `${EVENT_SK_PREFIX}${now.toISOString()}#\uffff`;
   const events: DeploymentEvent[] = [];
   let startKey: Record<string, unknown> | undefined;
 
@@ -15,11 +18,12 @@ async function loadWindowEvents(service: string, now: Date): Promise<DeploymentE
     const page = await doc.send(
       new QueryCommand({
         TableName: tableName(),
+        ConsistentRead: true,
         KeyConditionExpression: 'PK = :pk AND SK BETWEEN :from AND :to',
         ExpressionAttributeValues: {
           ':pk': servicePk(service),
           ':from': `${EVENT_SK_PREFIX}${since}`,
-          ':to': `${EVENT_SK_PREFIX}9999`,
+          ':to': throughNow,
         },
         ExclusiveStartKey: startKey,
       }),
@@ -56,12 +60,18 @@ export const handler = async (event: SQSEvent): Promise<SQSBatchResponse> => {
     try {
       const events = await loadWindowEvents(service, now);
       const metrics = computeMetrics(service, events, METRICS_WINDOW_DAYS, now);
-      await doc.send(
-        new PutCommand({
-          TableName: tableName(),
-          Item: { PK: servicePk(service), SK: METRICS_SK, ...metrics },
-        }),
-      );
+      try {
+        await doc.send(
+          new PutCommand({
+            TableName: tableName(),
+            Item: { PK: servicePk(service), SK: METRICS_SK, ...metrics },
+            ConditionExpression: 'attribute_not_exists(updatedAt) OR updatedAt <= :updatedAt',
+            ExpressionAttributeValues: { ':updatedAt': metrics.updatedAt },
+          }),
+        );
+      } catch (err) {
+        if (!(err instanceof ConditionalCheckFailedException)) throw err;
+      }
     } catch (err) {
       console.error('Failed to aggregate metrics for', service, err);
       failures.push(...messageIds.map((itemIdentifier) => ({ itemIdentifier })));

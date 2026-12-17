@@ -20,6 +20,12 @@ describe('parseEvent', () => {
     });
   });
 
+  it('rejects a deployment timestamp in the future', () => {
+    const result = parseEvent({ ...valid, deployedAt: '2026-10-28T12:00:00.001Z' }, NOW);
+
+    expect(result.ok).toBe(false);
+  });
+
   it.each([
     ['a non-object body', 'nope'],
     ['an array body', []],

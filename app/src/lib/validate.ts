@@ -39,6 +39,9 @@ export function parseEvent(body: unknown, now: Date = new Date()): ParseResult {
   if (input.deployedAt !== undefined) {
     const parsed = parseTimestamp(input.deployedAt, 'deployedAt');
     if (!parsed.ok) return parsed;
+    if (Date.parse(parsed.iso) > now.getTime()) {
+      return { ok: false, error: 'deployedAt must not be in the future' };
+    }
     deployedAt = parsed.iso;
   }
 
